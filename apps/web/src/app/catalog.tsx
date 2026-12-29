@@ -20,6 +20,14 @@ import { classifyFreshness, resolveReviewDate } from "../lib/freshness";
 import { groupRegions } from "../lib/region-search";
 import { loadMoreLabelKey, shouldShowPaginationSummary } from "../lib/catalog-pagination";
 import {
+  SKELETON_CARD_COUNT,
+  isRefreshingPreviousResults,
+  resolveCatalogResultsView,
+  resolveDisplayedFilters,
+  type CatalogFilterSnapshot,
+  type LoadedCatalogResult,
+} from "../lib/catalog-state";
+import {
   mergeBundlePrograms,
   searchBundlePrograms,
   REGIONAL_BUNDLES_CHANGED_EVENT,
@@ -54,8 +62,11 @@ export function Catalog() {
   const [filters, setFilters] = useState<Filters>(defaults);
   const [ready, setReady] = useState(false);
 
-  const [result, setResult] =
-    useState<ProgramSearchResult | null>(null);
+  const [loadedResult, setLoadedResult] =
+    useState<LoadedCatalogResult<ProgramSearchResult> | null>(null);
+  const result = loadedResult?.result ?? null;
+  const [offlineFilters, setOfflineFilters] =
+    useState<CatalogFilterSnapshot | null>(null);
 const [facets, setFacets] =
   useState<ProgramSearchFacets>({
     regions: [],
@@ -93,7 +104,6 @@ const [facets, setFacets] =
     activeRequest.current?.abort("reset");
     nextFocus.current = null;
 
-    setResult(null);
     setLoading(true);
     setLoadingMore(false);
     setCloudError(false);
@@ -139,11 +149,12 @@ const [facets, setFacets] =
     setCloudError(false);
     setUsingCachedFallback(false);
 
+    const snapshot = { ...filters };
     const searchParams = {
-      query: filters.query,
-      region: filters.region,
-      category: filters.category,
-      hasCheck: filters.checksOnly,
+      query: snapshot.query,
+      region: snapshot.region,
+      category: snapshot.category,
+      hasCheck: snapshot.checksOnly,
       limit: pageSize,
     };
 
@@ -153,7 +164,8 @@ const [facets, setFacets] =
           if (controller.signal.aborted) return;
 
           if (!page.fromCache) saveCachedCatalogSearch(searchParams, page);
-          setResult(page);
+          setLoadedResult({ result: page, filters: snapshot });
+          setOfflineFilters(null);
           setFacets(page.facets);
           setUsingCachedFallback(Boolean(page.fromCache));
           setLoading(false);
@@ -163,7 +175,8 @@ const [facets, setFacets] =
 
           const cached = loadCachedCatalogSearch(searchParams);
           if (cached) {
-            setResult(cached);
+            setLoadedResult({ result: cached, filters: snapshot });
+            setOfflineFilters(null);
             setFacets(cached.facets);
             setUsingCachedFallback(true);
             setCloudError(false);
@@ -171,6 +184,8 @@ const [facets, setFacets] =
             return;
           }
 
+          setLoadedResult(null);
+          setOfflineFilters(snapshot);
           setCloudError(true);
           setLoading(false);
         });
@@ -226,12 +241,14 @@ const [facets, setFacets] =
     if (
       loading ||
       loadingMore ||
-      !result?.has_more ||
-      !result.next_cursor
+      !loadedResult?.result.has_more ||
+      !loadedResult.result.next_cursor
     ) {
       return;
     }
 
+    const currentLoaded = loadedResult.result;
+    const currentFilters = loadedResult.filters;
     const controller = new AbortController();
 
     activeRequest.current?.abort();
@@ -242,12 +259,12 @@ const [facets, setFacets] =
     try {
       const page = await searchLivePrograms(
         {
-          query: filters.query,
-          region: filters.region,
-          category: filters.category,
-          hasCheck: filters.checksOnly,
+          query: currentFilters.query,
+          region: currentFilters.region,
+          category: currentFilters.category,
+          hasCheck: currentFilters.checksOnly,
           limit: pageSize,
-          cursor: result.next_cursor,
+          cursor: currentLoaded.next_cursor,
         },
         controller.signal,
       );
@@ -256,15 +273,15 @@ const [facets, setFacets] =
 
       if (
         page.has_more &&
-        page.next_cursor?.id === result.next_cursor.id &&
+        page.next_cursor?.id === currentLoaded.next_cursor?.id &&
         page.next_cursor?.published_at ===
-          result.next_cursor.published_at
+          currentLoaded.next_cursor?.published_at
       ) {
         throw new Error("Pagination cursor did not advance.");
       }
 
       const existingIds = new Set(
-        result.programs.map((program) => program.id),
+        currentLoaded.programs.map((program) => program.id),
       );
 
       const newPrograms = page.programs.filter(
@@ -272,16 +289,19 @@ const [facets, setFacets] =
       );
 
       if (newPrograms.length > 0) {
-        nextFocus.current = result.programs.length;
+        nextFocus.current = currentLoaded.programs.length;
       }
 
-      setResult({
-  ...page,
-  programs: [
-    ...result.programs,
-    ...newPrograms,
-  ],
-});
+      setLoadedResult({
+        result: {
+          ...page,
+          programs: [
+            ...currentLoaded.programs,
+            ...newPrograms,
+          ],
+        },
+        filters: currentFilters,
+      });
 
 setFacets(page.facets);
     } catch {
@@ -296,14 +316,21 @@ setFacets(page.facets);
   }
 
   const { query, region, category, checksOnly } = filters;
+  const displayedFilters = resolveDisplayedFilters(loadedResult, filters, offlineFilters);
 
-  const bundleParams = { query, region, category, hasCheck: checksOnly };
+  const bundleParams = {
+    query: displayedFilters.query,
+    region: displayedFilters.region,
+    category: displayedFilters.category,
+    hasCheck: displayedFilters.checksOnly,
+  };
+  const showOfflineFallback = Boolean(cloudError || offlineFilters);
   const displayResult = result
     ? mergeBundlePrograms(result, bundles, bundleParams)
-    : cloudError
+    : showOfflineFallback
       ? searchBundlePrograms(bundles, bundleParams)
       : null;
-  const bundleOnly = Boolean(cloudError && displayResult && displayResult.programs.length > 0);
+  const bundleOnly = Boolean(showOfflineFallback && displayResult && displayResult.programs.length > 0);
   const displayFacets = displayResult?.facets ?? facets;
 
   const results = (displayResult?.programs ?? []).map((program) => ({
@@ -322,6 +349,16 @@ setFacets(page.facets);
   ].sort();
   const totalCount = displayResult?.total_count ?? 0;
   const catalogCount = displayResult?.catalog_count ?? 0;
+  const resultsView = resolveCatalogResultsView({
+    loading,
+    cloudError,
+    bundleOnly,
+    resultCount: results.length,
+  });
+  const refreshingResults = isRefreshingPreviousResults({
+    loading,
+    resultCount: results.length,
+  });
 
 
   return (
@@ -353,7 +390,7 @@ setFacets(page.facets);
           {(query || region || category || checksOnly) && <button className="text-button" type="button" onClick={() => change(defaults)}>{t("catalog.clear_filters")}</button>}
         </div>
       </div>
-      <div className="catalog-results">
+      <div className="catalog-results" aria-busy={loading}>
         {bundleOnly && (
           <div className="checker-message" role="status">
             <span>Offline: showing verified regional bundle programs. The online directory is unreachable.</span>{" "}
@@ -402,7 +439,29 @@ setFacets(page.facets);
     ? t("catalog.unavailable")
     : `${totalCount} ${totalCount === 1 ? t("catalog.program_singular") : t("catalog.program_plural")}`}
         </p>
-       {!loading && (!cloudError || bundleOnly) && results.length === 0 ? (
+        {resultsView === "skeleton" && (
+          <ul className="program-grid" aria-hidden="true">
+            {Array.from({ length: SKELETON_CARD_COUNT }, (_, index) => (
+              <li className="panel program-card skeleton-card" key={index}>
+                <div className="card-top">
+                  <span className="skeleton-block skeleton-icon" />
+                  <span className="skeleton-block skeleton-tag" />
+                </div>
+                <span className="skeleton-block skeleton-meta" />
+                <span className="skeleton-block skeleton-title" />
+                <span className="skeleton-block skeleton-title short" />
+                <span className="skeleton-block skeleton-line" />
+                <span className="skeleton-block skeleton-line medium" />
+                <span className="skeleton-block skeleton-line short" />
+                <span className="skeleton-block skeleton-meta wide" />
+                <div className="card-actions">
+                  <span className="skeleton-block skeleton-arrow" />
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        {resultsView === "empty" && (
           <div className="panel empty">
             <CategoryIcon category="" />
             <h3>{catalogCount === 0 ? t("catalog.empty_title") : t("catalog.empty_filtered_title")}</h3>
@@ -411,9 +470,15 @@ setFacets(page.facets);
               ? <Link className="button secondary" href={workspaceKey ? "/workspace/" : "/#checks"}>{t(workspaceKey ? "catalog.open_workspace" : "nav.private_checks")}</Link>
               : <button className="secondary" type="button" onClick={() => change(defaults)}>{t("catalog.reset_search")}</button>}
           </div>
-        ) : (
+        )}
+        {resultsView === "results" && (
           <>
-            <ul className="program-grid" ref={grid}>
+            <ul
+              className="program-grid"
+              ref={grid}
+              data-refreshing={refreshingResults ? "true" : undefined}
+              inert={refreshingResults || undefined}
+            >
               {results.map((program) => {
                 const rpInputs = (program.rulepack_spec as { inputs?: unknown } | undefined)?.inputs;
                 const qs = program.questions_spec;
@@ -426,7 +491,7 @@ setFacets(page.facets);
                 return (
                   <li className="panel program-card" key={program.id}>
                     <div className="card-top">
-                      <CategoryIcon category={category || program.category} />
+                      <CategoryIcon category={displayedFilters.category || program.category} />
                       <span className={program.hasCheck ? "tag check-tag" : "tag"}>
                         {program.hasCheck ? `${t("catalog.private_check_tag")} · ${questionCount}q` : t("catalog.guidance_badge")}
                       </span>
@@ -437,7 +502,7 @@ setFacets(page.facets);
                     <p className="card-meta">{program.region} <span aria-hidden="true">·</span> {program.category}</p>
                     <h3>
                       <Link
-                        href={programDetailHref(program.id, catalogReturnHref(filters))}
+                        href={programDetailHref(program.id, catalogReturnHref(displayedFilters))}
                         prefetch={false}
                       >
                         {program.title}
