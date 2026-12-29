@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type RefObject } from "react";
+import { useCallback, useEffect, useState, type ChangeEvent, type RefObject } from "react";
 import {
   VAULT_VERSION_DUAL,
   VAULT_VERSION_DUAL_AAD,
@@ -17,10 +17,21 @@ import {
 import {
   clearVault,
   deleteVaultEnvelope,
+  VaultImportConflictError,
+  importVaultEnvelopes,
   listVaultKeys,
   loadVaultEnvelope,
   saveVaultEnvelope,
 } from "../../../lib/vault-idb";
+import { triggerBlobDownload } from "../../../lib/download";
+import {
+  VAULT_BACKUP_FILENAME,
+  VAULT_BACKUP_MAX_BYTES,
+  createVaultBackup,
+  parseVaultBackup,
+  vaultBackupErrorKey,
+  type VaultBackupEntry,
+} from "../../../lib/vault-backup";
 import { useI18n } from "../../locale-provider";
 
 type Props = {
@@ -145,6 +156,9 @@ export function VaultPanel({ formRef, checkId, programTitle, inputIds, ready, on
   const [hasPrfUnlock, setHasPrfUnlock] = useState(false);
   const [prfSupport, setPrfSupport] = useState<PrfSupport>("checking");
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  // A checked backup waiting for the person to confirm it may replace saved checks.
+  const [pendingImport, setPendingImport] = useState<{ entries: VaultBackupEntry[]; replaces: string[] } | null>(null);
+  const [skippedCount, setSkippedCount] = useState(0);
   // Answers are stored per checker: the same input name can mean a different limit elsewhere.
   const key = `answers:${checkId}`;
   const currentLabel = programTitle || checkId;
@@ -176,6 +190,9 @@ export function VaultPanel({ formRef, checkId, programTitle, inputIds, ready, on
   }, []);
 
   async function attempt(action: () => Promise<string>, failureKey: string) {
+    // Any new action retires an open "replace saved vaults?" prompt, so its Replace
+    // button can never outlive the warning that explained it.
+    setPendingImport(null);
     setBusy(true);
     setMessageKey("vault.working");
     try {
@@ -296,6 +313,79 @@ export function VaultPanel({ formRef, checkId, programTitle, inputIds, ready, on
     }, "vault.clear_failed");
   }
 
+  function exportBackup() {
+    void attempt(async () => {
+      const keys = await listVaultKeys();
+      const entries = await Promise.all(keys.map(async (entryKey) => ({
+        key: entryKey,
+        envelope: await loadVaultEnvelope(entryKey),
+      })));
+      let backup: ReturnType<typeof createVaultBackup>;
+      try {
+        // Only the stored ciphertext envelopes go in the file; nothing is decrypted here.
+        // Refused before download if the file would break the import limits.
+        backup = createVaultBackup(entries);
+      } catch (error) {
+        return vaultBackupErrorKey(error);
+      }
+      triggerBlobDownload(VAULT_BACKUP_FILENAME, "application/json", backup.json);
+      setSkippedCount(backup.skipped);
+      return backup.skipped > 0 ? "vault.backup_exported_partial" : "vault.backup_exported";
+    }, "vault.backup_export_failed");
+  }
+
+  // One atomic write: the overwrite check and every save share a transaction, so either all
+  // entries are saved or none are. Entries that would replace an unapproved saved vault stop
+  // the import and ask again, even if another tab saved them after the first check.
+  async function saveImportedEntries(entries: VaultBackupEntry[], approved: string[]) {
+    try {
+      await importVaultEnvelopes(entries, approved);
+      return "vault.backup_imported";
+    } catch (error) {
+      if (error instanceof VaultImportConflictError) {
+        setPendingImport({ entries, replaces: [...new Set([...approved, ...error.keys])] });
+        return "vault.backup_confirm_overwrite";
+      }
+      throw error;
+    } finally {
+      await refreshKeys();
+    }
+  }
+
+  function onImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    setPendingImport(null);
+    if (!file) return;
+    void attempt(async () => {
+      let entries: VaultBackupEntry[];
+      try {
+        if (file.size > VAULT_BACKUP_MAX_BYTES) return "vault.backup_invalid";
+        entries = parseVaultBackup(await file.text());
+      } catch (error) {
+        return vaultBackupErrorKey(error);
+      }
+      return saveImportedEntries(entries, []);
+    }, "vault.backup_import_failed");
+  }
+
+  function confirmImport() {
+    const pending = pendingImport;
+    if (!pending) return;
+    void attempt(() => saveImportedEntries(pending.entries, pending.replaces), "vault.backup_import_failed");
+  }
+
+  function cancelImport() {
+    setPendingImport(null);
+    setMessageKey("vault.backup_import_cancelled");
+  }
+
+  const statusText = messageKey === "vault.backup_confirm_overwrite" && pendingImport
+    ? t(messageKey).replace("{count}", String(pendingImport.replaces.length))
+    : messageKey === "vault.backup_exported_partial"
+      ? t(messageKey).replace("{count}", String(skippedCount))
+      : messageKey ? t(messageKey) : "";
+
   return (
     <details className="panel">
       <summary>{t("vault.summary")}</summary>
@@ -354,7 +444,24 @@ export function VaultPanel({ formRef, checkId, programTitle, inputIds, ready, on
           </ul>
         </div>
       )}
-      <p role="status">{messageKey ? t(messageKey) : ""}</p>
+      <h3>{t("vault.backup_heading")}</h3>
+      <p className="muted">{t("vault.backup_description")}</p>
+      <div className="actions">
+        <button type="button" className="secondary" disabled={busy || savedKeys.length === 0} onClick={exportBackup}>
+          {t("vault.export_backup")}
+        </button>
+        <label className="secondary">
+          {t("vault.import_backup")}
+          <input type="file" accept="application/json,.json" disabled={busy} onChange={onImportFile} />
+        </label>
+      </div>
+      {pendingImport && (
+        <div className="actions">
+          <button type="button" className="secondary" disabled={busy} onClick={confirmImport}>{t("vault.backup_confirm_replace")}</button>
+          <button type="button" className="secondary" onClick={cancelImport}>{t("vault.cancel")}</button>
+        </div>
+      )}
+      <p role="status">{statusText}</p>
     </details>
   );
 }
