@@ -216,9 +216,9 @@ export function VaultPanel({ formRef, checkId, programTitle, inputIds, ready, on
       const value = answers[id];
       const field = controls.namedItem(id);
       if (typeof value !== "string") continue;
-      if (field instanceof RadioNodeList || field instanceof HTMLInputElement) {
+      if (field instanceof RadioNodeList || field instanceof HTMLInputElement || field instanceof HTMLSelectElement) {
         field.value = value;
-        count += 1;
+        if (field.value === value) count += 1;
       }
     }
     onRestore(count);

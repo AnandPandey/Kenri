@@ -482,8 +482,12 @@ func fetchLiveProgramsPaginated(
 
 	endpoint := base + "/rest/v1/workspace_live_programs?select=id,slug,title,source,rulepack_spec&order=published_at.asc,id.asc"
 	var all []LiveProgram
+	const maxPages = 1000
 
-	for offset := 0; ; {
+	for offset, pages := 0, 0; ; pages++ {
+		if pages >= maxPages {
+			return nil, fmt.Errorf("fetch workspace_live_programs exceeded %d pages without completing", maxPages)
+		}
 		page, done, err := fetchLiveProgramsPage(ctx, client, endpoint, apiKey, offset, pageSize)
 		if err != nil {
 			return nil, err
