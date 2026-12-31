@@ -21,9 +21,12 @@ export declare class SdJwtError extends Error {
   code: SdJwtErrorCode;
 }
 
+/** `kid` picks a key when the token names one; the DOM `JsonWebKey` type lacks it. */
+export type TrustedJwk = JsonWebKey & { kid?: string };
+
 export interface VerifySdJwtVcOptions {
   /** Public P-256 JWKs you trust, keyed by the exact `iss` value. */
-  trustedIssuers: Record<string, JsonWebKey | JsonWebKey[]>;
+  trustedIssuers: Record<string, TrustedJwk | TrustedJwk[]>;
   /** Accept only these credential types. */
   expectedVct?: string | string[];
   /** What the holder's key binding JWT must contain. Use a fresh nonce for each request. */
