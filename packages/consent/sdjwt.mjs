@@ -12,8 +12,9 @@ const CREDENTIAL_TYPES = new Set(['dc+sd-jwt', 'vc+sd-jwt']);
 // Registered claims the issuer must sign in the clear.
 const NOT_DISCLOSABLE = new Set(['iss', 'nbf', 'exp', 'cnf', 'vct', 'vct#integrity', 'status']);
 
-// Only results created by verifySdJwtVc are accepted by applyVerifiedClaims.
-const verifiedResults = new WeakSet();
+// Only results created by verifySdJwtVc are accepted by applyVerifiedClaims. The value
+// is the accepted deadline, so a configured clock skew applies to both steps.
+const verifiedResults = new WeakMap();
 
 export class SdJwtError extends Error {
   constructor(code, message) {
@@ -305,7 +306,7 @@ export async function verifySdJwtVc(presentation, options = {}) {
     expiresAt: exp,
     keyBound,
   });
-  verifiedResults.add(result);
+  verifiedResults.set(result, exp + clockSkewSeconds);
   return result;
 }
 
@@ -331,7 +332,7 @@ export function applyVerifiedClaims(verification, inputs, claimMap, options = {}
     fail('unverified', 'Expected the result of verifySdJwtVc');
   }
   const now = Number(options.now ?? Date.now()) / 1000;
-  if (!Number.isFinite(now) || now >= verification.expiresAt) fail('expired', 'Credential has expired');
+  if (!Number.isFinite(now) || now >= verifiedResults.get(verification)) fail('expired', 'Credential has expired');
   if (!isObject(inputs) || !isObject(claimMap)) fail('malformed', 'inputs and claimMap must be objects');
 
   const merged = {};
