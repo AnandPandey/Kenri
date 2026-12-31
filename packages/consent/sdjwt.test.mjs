@@ -222,3 +222,13 @@ test('forged or expired results and non-scalar claims cannot be applied', async 
   );
   assert.throws(() => applyVerifiedClaims(verification, {}, { key: 'cnf' }, { now: NOW }), code('unsupported_claim'));
 });
+
+test('the clock skew accepted at verification also applies when claims are used', async () => {
+  const verification = await verify(await present({ payload: { exp: T - 30 } }), { clockSkewSeconds: 60 });
+  assert.equal(verification.expiresAt, T - 30);
+  assert.equal(applyVerifiedClaims(verification, {}, { dob: 'dob' }, { now: NOW }).assurance, 'verified');
+  assert.throws(
+    () => applyVerifiedClaims(verification, {}, { dob: 'dob' }, { now: NOW + 30_000 }),
+    (err) => err.code === 'expired',
+  );
+});
